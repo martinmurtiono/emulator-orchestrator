@@ -1,0 +1,27 @@
+{
+  "name": "emulator-orchestrator",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Hands out per-visitor Android emulator containers (google/android-emulator-container-scripts) with a queue, and serves the android-emulator-webrtc gateway protocol for each session.",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/index.ts",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p client",
+    "test": "sh test/run.sh"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.14.0",
+    "@grpc/proto-loader": "^0.8.0",
+    "dockerode": "^4.0.9",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@types/dockerode": "^3.3.44",
+    "@types/node": "^24.10.0",
+    "@types/ws": "^8.18.1",
+    "typescript": "^5.9.3"
+  }
+}

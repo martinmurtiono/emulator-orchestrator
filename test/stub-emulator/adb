@@ -1,0 +1,7 @@
+#!/bin/sh
+# Fake adb for the stub emulator: logs each call; "shell" blocks like a running scrcpy server.
+echo "$*" >> /tmp/adb.log
+case "$1" in
+  shell) exec sleep 86400 ;;
+  *) exit 0 ;;
+esac
