@@ -4,9 +4,10 @@ import { Writable } from 'node:stream'
 import Docker from 'dockerode'
 import { config as appConfig, type Config } from './config.ts'
 import { errMsg, log } from './log.ts'
+import type { ScrcpyServer, StreamTarget } from './scrcpy.ts'
 
 /** Every container we start carries this label, so stale ones can be found and removed. */
-const LABEL = 'emulator-orchestrator.slot'
+export const LABEL = 'emulator-orchestrator.slot'
 /** Golden images are tagged <repo>:<hash of what went into them>. */
 const GOLDEN_REPO = 'emulator-orchestrator-golden'
 const SNAPSHOT_NAME = 'golden'
@@ -16,13 +17,13 @@ const AVD_CONFIG = '/android-home/MediumPhone.avd/config.ini'
 const BASE_LAUNCHER = '/android/sdk/launch-emulator.sh'
 const GOLDEN_LAUNCHER = '/android/sdk/launch-golden.sh'
 /** Where the scrcpy server lives on the phone. */
-const SCRCPY_DEVICE_PATH = '/data/local/tmp/scrcpy-server.jar'
+export const SCRCPY_DEVICE_PATH = '/data/local/tmp/scrcpy-server.jar'
 /**
  * scrcpy's socket is in Android; `adb forward` makes it 127.0.0.1:SCRCPY_FORWARD_PORT inside the container, and
  * socat (started with the emulator) makes that reachable from the orchestrator as <container>:SCRCPY_PORT.
  */
 const SCRCPY_FORWARD_PORT = 27183
-export const SCRCPY_PORT = 27200
+const SCRCPY_PORT = 27200
 const SOCAT = `command -v socat >/dev/null && socat TCP-LISTEN:${SCRCPY_PORT},reuseaddr,fork TCP:127.0.0.1:${SCRCPY_FORWARD_PORT} &`
 
 /**
@@ -34,13 +35,15 @@ const SOCAT = `command -v socat >/dev/null && socat TCP-LISTEN:${SCRCPY_PORT},re
  * nothing left to install. Without it, every slot cold-boots, wipes and sets up the device itself.
  */
 export class EmulatorDriver {
-  private docker = new Docker() // DOCKER_HOST, or /var/run/docker.sock
-  private cfg: Config['emulator']
-  private app: Config['app']
+  /** The emulator answers gRPC (boot status, GPS) on EMULATOR_GRPC_PORT. */
+  readonly grpc: boolean = true
+  protected docker = new Docker() // DOCKER_HOST, or /var/run/docker.sock
+  protected cfg: Config['emulator']
+  protected app: Config['app']
   private apk: Buffer | null = null
   private keyboardApk: Buffer | null = null
-  private scrcpyServer: Buffer | null = null
-  private scrcpyCfg: Config['scrcpy']
+  protected scrcpyServer: Buffer | null = null
+  protected scrcpyCfg: Config['scrcpy']
   /** What slots run, settled by `ready`: the golden image, or the base image if snapshots are off or failed. */
   private runImage = ''
   private golden = false
@@ -127,7 +130,7 @@ export class EmulatorDriver {
     }
   }
 
-  private async create(name: string, label: string, image: string, cold: boolean): Promise<string> {
+  protected async create(name: string, label: string, image: string, cold: boolean): Promise<string> {
     await this.remove(name)
     const container = await this.docker.createContainer({
       name,
@@ -388,7 +391,7 @@ export class EmulatorDriver {
   }
 
   /** The emulator reports "booted" a little before the package manager is ready. */
-  private async waitForAndroid(id: string, isCurrent: () => boolean) {
+  protected async waitForAndroid(id: string, isCurrent: () => boolean) {
     const deadline = Date.now() + 120_000
     for (;;) {
       if (!isCurrent()) return
@@ -399,7 +402,7 @@ export class EmulatorDriver {
     }
   }
 
-  private async pushScrcpy(id: string) {
+  protected async pushScrcpy(id: string) {
     if (!this.scrcpyServer) return
     await this.docker.getContainer(id).putArchive(tarSingleFile('scrcpy-server.jar', this.scrcpyServer), { path: '/tmp' })
     const r = await this.adb(id, ['push', '/tmp/scrcpy-server.jar', SCRCPY_DEVICE_PATH], 60_000)
@@ -411,10 +414,19 @@ export class EmulatorDriver {
    * (connect, then read its dummy byte). It runs until the stream's sockets close. `scid` tells streams apart:
    * a reconnecting visitor gets a new one, and the forward switches to it.
    */
-  async startScrcpy(id: string, scid: string): Promise<{ exited: Promise<string> }> {
+  async startScrcpy({ containerId: id, host }: StreamTarget, scid: string): Promise<ScrcpyServer> {
     const socket = `localabstract:scrcpy_${scid}`
     const fwd = await this.adb(id, ['forward', `tcp:${SCRCPY_FORWARD_PORT}`, socket], 15_000)
     if (fwd.exitCode !== 0) throw new Error(`adb forward failed: ${fwd.output}`)
+    const exited = this.exec(id, [this.cfg.adbPath, 'shell', this.scrcpyCommand(scid)], 24 * 3600_000).then(
+      (r) => r.output,
+      (err) => errMsg(err),
+    )
+    return { exited, address: { host, port: SCRCPY_PORT } }
+  }
+
+  /** The shell command that runs the scrcpy server for one stream. */
+  protected scrcpyCommand(scid: string): string {
     const { version, bitRate, maxFps } = this.scrcpyCfg
     const args = [
       `scid=${scid}`,
@@ -432,15 +444,10 @@ export class EmulatorDriver {
       // stream on this phone (a reconnect, a reload) would find nothing to run.
       'cleanup=false',
     ]
-    const cmd = `CLASSPATH=${SCRCPY_DEVICE_PATH} app_process / com.genymobile.scrcpy.Server ${version} ${args.join(' ')}`
-    const exited = this.exec(id, [this.cfg.adbPath, 'shell', cmd], 24 * 3600_000).then(
-      (r) => r.output,
-      (err) => errMsg(err),
-    )
-    return { exited }
+    return `CLASSPATH=${SCRCPY_DEVICE_PATH} app_process / com.genymobile.scrcpy.Server ${version} ${args.join(' ')}`
   }
 
-  private async install(id: string, file: string, apk: Buffer) {
+  protected async install(id: string, file: string, apk: Buffer) {
     await this.docker.getContainer(id).putArchive(tarSingleFile(file, apk), { path: '/tmp' })
     const r = await this.adb(id, ['install', '-r', '-g', `/tmp/${file}`], 180_000)
     if (r.exitCode !== 0 || !r.output.includes('Success')) throw new Error(`adb install ${file} failed: ${r.output}`)
@@ -520,11 +527,13 @@ export class EmulatorDriver {
   /** Brings the app to the front (used again when a warm emulator is handed to a visitor). */
   async launchApp(id: string) {
     if (!this.app.package) return
-    const r = await this.adb(id, ['shell', 'monkey', '-p', this.app.package, '-c', 'android.intent.category.LAUNCHER', '1'], 30_000)
+    // --pct-syskeys 0: monkey refuses to run on a device with no physical keys (redroid) unless told not to press any.
+    const launch = ['monkey', '--pct-syskeys', '0', '-p', this.app.package, '-c', 'android.intent.category.LAUNCHER', '1']
+    const r = await this.adb(id, ['shell', ...launch], 30_000)
     if (r.exitCode !== 0) log.warn('could not launch app', { package: this.app.package, output: r.output })
   }
 
-  private adb(id: string, args: string[], timeoutMs: number) {
+  protected adb(id: string, args: string[], timeoutMs: number): Promise<{ exitCode: number; output: string }> {
     return this.exec(id, [this.cfg.adbPath, ...args], timeoutMs)
   }
 }
@@ -534,7 +543,7 @@ export function sleep(ms: number) {
 }
 
 /** A tar archive holding one regular file, which is what Docker's putArchive wants. */
-function tarSingleFile(name: string, data: Buffer): Buffer {
+export function tarSingleFile(name: string, data: Buffer): Buffer {
   const header = Buffer.alloc(512)
   const octal = (n: number, len: number) => n.toString(8).padStart(len - 1, '0') + '\0'
   header.write(name, 0, 100, 'utf8')

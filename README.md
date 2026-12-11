@@ -1,7 +1,8 @@
 # emulator-orchestrator
 
-Gives each portfolio visitor their own Android emulator to try your app in the browser. It runs at most
-`MAX_EMULATORS` (default 4) containers from
+Gives each portfolio visitor their own Android phone to try your app in the browser. It runs at most
+`MAX_EMULATORS` (default 4) phones, each in its own container: [redroid](https://github.com/remote-android/redroid-doc)
+by default, or the Android Emulator from
 [google/android-emulator-container-scripts](https://github.com/google/android-emulator-container-scripts).
 When all of them are in use, visitors wait in a queue. When the queue is full, the API answers **busy**.
 
@@ -9,24 +10,75 @@ When all of them are in use, visitors wait in a queue. When the queue is full, t
  browser (portfolio)                       this host
  ──────────────────                        ──────────────────────────────────────────────────────────────
  EmulatorSession ── POST /api/sessions ──▶ orchestrator ──Docker API──▶ emu-slot-0 … emu-slot-3
-                 ◀─ queued / starting /     │  (queue, warm pool,        (one emulator per visitor,
-                    ready + gateway URL     │   timeouts)                  thrown away afterwards)
- ScrcpyPlayer ═══ one WebSocket ═══════▶ gateway /e/<session>/… ══ TCP ══▶ scrcpy server in that emulator
-   (<canvas>)  ◀═ H.264 video / input ═▶  (input allowlist)            (via socat + adb forward)
+                 ◀─ queued / starting /     │  (queue, warm pool,        (one phone per visitor,
+                    ready + gateway URL     │   timeouts, adb)             thrown away afterwards)
+ ScrcpyPlayer ═══ one WebSocket ═══════▶ gateway /e/<session>/… ══ TCP ══▶ scrcpy server on that phone
+   (<canvas>)  ◀═ H.264 video / input ═▶  (input allowlist)            (via adb forward)
 ```
 
-- **One fresh emulator per visitor.** Containers boot with `-wipe-data`, and each container is deleted when its visitor leaves, so no visitor ever sees another visitor's state.
-- **Warm pool.** `WARM_POOL_SIZE` emulators boot ahead of time, so the next visitor gets one immediately instead of waiting through a 30–60 s boot.
+- **One fresh phone per visitor.** Each phone boots from a clean image, and its container is deleted when its visitor leaves, so no visitor ever sees another visitor's state.
+- **Warm pool.** `WARM_POOL_SIZE` phones boot ahead of time, so the next visitor gets one immediately instead of waiting for a boot.
 - **Queue.** A queued visitor sees their place in line and a rough wait estimate. Beyond `MAX_QUEUE_LENGTH` the API returns `503 busy`.
 - **Session limits.** A session ends after `SESSION_MAX_SECONDS`. It also ends when the page stops sending heartbeats or its stream is closed (tab closed). An open stream WebSocket counts as a heartbeat.
 - **Streams over [scrcpy](https://github.com/Genymobile/scrcpy), through the page's own origin.** Screen and input share one WebSocket, so they pass any reverse proxy the page itself passes (nginx, Nginx Proxy Manager, Cloudflare Tunnel): no WebRTC, UDP, STUN or TURN, and nothing extra to forward on the router. The browser decodes H.264 with WebCodecs (Chrome/Edge 94+, Firefox 130+, Safari 16.4+).
 - **Input allowlist.** The gateway only passes touches, scrolling, text, Back and editing keys to the phone. scrcpy's other controls (Home, Power, notification panel, clipboard, starting apps, rotation) are dropped.
 - Removes its containers on shutdown and cleans up leftovers on start. If a boot fails, it retries with backoff.
 
-## 1. Build an emulator image
+## 1. Prepare the host
 
-You need Linux with KVM (`/dev/kvm`) and Docker. Budget about **2–3 GiB of RAM and 1–2 CPU cores per
-emulator**. On a 4-core / 11 GiB machine, 4 emulators at once will be slow. Consider `MAX_EMULATORS=2` or 3.
+### redroid (default)
+
+[redroid](https://github.com/remote-android/redroid-doc) runs Android in a container on the host's own kernel, with
+no virtual machine. There is nothing to build: the default image is `redroid/redroid:15.0.0_64only-latest`
+(Android 15, 64-bit only).
+
+```sh
+docker pull redroid/redroid:15.0.0_64only-latest
+# Android's binder IPC, which redroid needs from the host kernel (on Ubuntu: in linux-modules-extra-$(uname -r)):
+sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"
+# … and at every boot:
+echo binder_linux | sudo tee /etc/modules-load.d/redroid.conf
+echo 'options binder_linux devices="binder,hwbinder,vndbinder"' | sudo tee /etc/modprobe.d/redroid.conf
+```
+
+The orchestrator refuses to start without binder. Budget about **1 GiB of RAM per phone**, and CPU according to the
+frame rate (below).
+
+Measured on an 8-core VM with no GPU, at 720x1600 and `SCRCPY_MAX_FPS=15`, for one phone:
+
+| | redroid | emulator (golden snapshot) |
+| --- | --- | --- |
+| Ready for a visitor after starting | ~12 s from cold, app set up | seconds (after a ~1 min one-off snapshot build) |
+| RAM | ~1 GiB | ~3.6 GiB |
+| CPU, idle (warm, waiting) | ~2% | 7–24% of a core |
+| CPU, in use | ~0.4 cores | ~2.9 cores |
+
+Without a GPU, redroid draws every frame in software, so `SCRCPY_MAX_FPS` (which with redroid is also the phone's
+display refresh rate) sets most of its CPU use: 60 fps took about 3 cores. redroid can only use Intel and AMD GPUs
+(through Mesa), not NVIDIA's driver.
+
+What to know:
+
+- **Privileged containers.** Android's init needs `--privileged` (it didn't boot with every capability added, no
+  seccomp or AppArmor, and all devices allowed). Android shares the host's kernel and runs as root in that
+  container, so a kernel exploit reachable from inside the phone reaches the host: a weaker boundary than the
+  emulator's VM. See [Security](#security).
+- **It shows on the host.** Each phone's Android processes appear in the host's process list, and each phone mounts
+  about 36 Android system packages (APEX) as loop devices, which desktop file managers list as unmounted volumes.
+  They all go away with the phone's container.
+- **No gRPC:** the gateway's `status` and `gps` endpoints answer `501` (the portfolio uses neither).
+- **No snapshots:** `EMULATOR_SNAPSHOT` is ignored; every phone boots fresh and is set up in a few seconds.
+- The orchestrator runs adb itself (it's in its image) and reaches each phone's adbd at `<slot>:5555` on
+  `emulator-net`. Nothing is published on the host.
+
+### Or: the Android Emulator
+
+`EMULATOR_BACKEND=emulator` runs the Android Emulator under KVM instead: a full VM per phone, so stronger isolation,
+plus gRPC (`status`, `gps`) and snapshots, at several times the memory and CPU.
+
+You need Linux with KVM (`/dev/kvm`; inside a VM, nested virtualisation) and Docker. Budget about **2–3 GiB of RAM
+and 1–2 CPU cores per emulator**. On a 4-core / 11 GiB machine, 4 emulators at once will be slow. Consider
+`MAX_EMULATORS=2` or 3.
 
 Use a **current** emulator (the orchestrator talks to its gRPC service for boot status), and an image with
 `socat` (emu-docker images have it): it exposes the phone's scrcpy socket to the orchestrator.
@@ -41,6 +93,8 @@ emu-docker list | grep 'android x86_64'       # pick a system image
 emu-docker create stable 'V android x86_64$' --no-metrics --repo local/
 docker images | grep local/                   # → local/35-aosp-x64-no-metrics:latest
 ```
+
+Then set `EMULATOR_BACKEND=emulator` and `EMULATOR_IMAGE=local/35-aosp-x64-no-metrics:latest`.
 
 Pick an API level your app supports. Plain AOSP images (`android`) have no Google Play services, Gboard or other
 Google apps running in the background: lighter and faster than `google_apis`, and they include Android's basic keyboard.
@@ -57,24 +111,26 @@ cp .env.example .env
 
 | Setting | What it does |
 | --- | --- |
-| `EMULATOR_IMAGE` | The image from step 1. **Required.** |
-| `APP_APK_PATH`, `APP_PACKAGE` | Copy your APK to `./apk/` and set e.g. `APP_APK_PATH=/apk/app.apk` and `APP_PACKAGE=com.you.app`. The APK is installed in the golden snapshot (or on every fresh emulator without one) and opened when a visitor gets the emulator. |
+| `EMULATOR_BACKEND` | `redroid` (default) or `emulator`. See [step 1](#1-prepare-the-host). |
+| `EMULATOR_IMAGE` | The phone image. Defaults to `redroid/redroid:15.0.0_64only-latest` with redroid; **required** with the emulator (the image from step 1). |
+| `APP_APK_PATH`, `APP_PACKAGE` | Copy your APK to `./apk/` and set e.g. `APP_APK_PATH=/apk/app.apk` and `APP_PACKAGE=com.you.app`. The APK is installed on every fresh phone (with the emulator: once, in the golden snapshot) and opened when a visitor gets the phone. |
 | `MAX_EMULATORS` | Containers running at once, warm ones included (default 4). |
-| `WARM_POOL_SIZE` | Spare emulators booted ahead of time (default 1). |
+| `WARM_POOL_SIZE` | Spare phones booted ahead of time (default 1). |
 | `MAX_QUEUE_LENGTH` | Visitors who can wait; beyond that the API answers busy (default 10, 0 = no queue). |
 | `SESSION_MAX_SECONDS` / `HEARTBEAT_TIMEOUT_SECONDS` | Time limit per visitor / how quickly an abandoned tab is noticed. |
-| `ONE_SESSION_PER_IP` | Starting again from the same IP returns that IP's session instead of using another emulator. |
+| `ONE_SESSION_PER_IP` | Starting again from the same IP returns that IP's session instead of using another phone. |
 | `TRUSTED_PROXY_HOPS` | Set to `1` when a reverse proxy such as the portfolio's nginx sits in front, so the real client IP is used. |
 | `CORS_ORIGINS` | e.g. `https://google.com`; empty allows any origin. |
-| `EMULATOR_SNAPSHOT` | Start emulators from a golden snapshot (default `true`, needs an APK). See below. |
+| `EMULATOR_SNAPSHOT` | Emulator only: start from a golden snapshot (default `true`, needs an APK). See below. |
 | `EMULATOR_SCREEN` | Phone screen as `WIDTHxHEIGHT@DPI` (default `720x1600@280`, which lays out like a 1080x2400@420 phone with 2.25x fewer pixels to render and stream). |
 | `KEYBOARD_IME`, `KEYBOARD_APK_PATH` | The only keyboard allowed (e.g. AOSP's `com.android.inputmethod.latin/.LatinIME`), optionally installed from an APK first. Every other keyboard (Gboard, voice typing) is disabled. |
-| `EMULATOR_PARAMS`, `EMULATOR_MEMORY_MB`, `EMULATOR_CPUS` | Extra emulator flags and per-container limits. (`-memory` doesn't help: the emulator raises API 35 images to 4 GB.) |
+| `EMULATOR_PARAMS`, `EMULATOR_MEMORY_MB`, `EMULATOR_CPUS` | Extra emulator flags (with redroid: extra boot parameters such as `androidboot.redroid_net_ndns=1`) and per-container limits. (`-memory` doesn't help: the emulator raises API 35 images to 4 GB.) |
+| `SCRCPY_MAX_FPS`, `SCRCPY_BIT_RATE` | Stream frame cap (default 60; with redroid also the display refresh rate) and H.264 bit rate (default 4 Mbit/s). |
 
 Every setting is listed in `.env.example`.
 
 **Kiosk mode (show only the app).** Set `APP_DEVICE_OWNER` to a `DeviceAdminReceiver` in your app. After installing,
-the orchestrator runs `dpm set-device-owner` on the freshly wiped emulator. The app can then pin itself with
+the orchestrator runs `dpm set-device-owner` on the fresh phone. The app can then pin itself with
 lock task mode: Home and Recents disappear, the notification shade and power menu stop working, and no other app can be
 started. GorillaLifts does this in `kiosk/KioskMode.kt` (it also makes itself the home screen, so a crash or a Home key
 sent over the API reopens the app instead of showing the launcher). On a normal phone the app is never device owner, so this code does nothing there.
@@ -82,7 +138,7 @@ GorillaLifts also hides the status and navigation bars, keeps the screen on, and
 factory reset, other users, volume, calls, autofill or system error dialogs).
 
 
-**Golden snapshot (fast start).** A cold boot plus install and setup takes about 45 seconds per emulator. With
+**Golden snapshot (emulator only).** A cold boot plus install and setup takes about 45 seconds per emulator. With
 `EMULATOR_SNAPSHOT=true` the orchestrator does that once, on start: it boots an emulator, installs and sets everything up,
 opens the app in kiosk mode, saves a quickboot snapshot and commits the result as the image
 `emulator-orchestrator-golden:<hash>`. Every emulator then starts from that snapshot, ready in about 7-9 seconds with
@@ -176,15 +232,16 @@ connection for the same session closes the older one (code 4002), and an ending 
 
 ## Security
 
-Visitors get a real Android device running **on your network**. Anything the emulator can reach, they can reach,
+Visitors get a real Android device running **on your network**. Anything the phone can reach, they can reach,
 for example by opening Chrome on the device.
 
-- **Block the emulator network from your LAN.** Emulators run on `emulator-net`, `172.31.250.0/24` by default (`EMULATOR_SUBNET`):
+- **Block the phones' network from your LAN.** Phones run on `emulator-net`, `172.31.250.0/24` by default (`EMULATOR_SUBNET`):
   ```sh
   sudo iptables -I DOCKER-USER -s 172.31.250.0/24 -d 192.168.0.0/16 -j DROP
   sudo iptables -I DOCKER-USER -s 172.31.250.0/24 -d 10.0.0.0/8 -j DROP
   ```
   Use `iptables-persistent` or similar to keep these rules after a reboot. Services listening on the host itself are still reachable at `172.31.250.1`.
+- **With redroid, the phones are privileged containers on the host's kernel** (see [redroid](#redroid-default)). Visitors only reach the kiosked app through the gateway's input allowlist, never adb or a shell, but a kernel bug reachable from an Android app would be a way onto the host. If this host is itself a VM, that is where an escape would land.
 - **The Docker socket.** The orchestrator has the Docker socket mounted, so it effectively has root on the host. Only expose its HTTP API, never the socket.
 - **Keep visitors in the app (optional).** Ship your demo build with a screen-pinning / lock-task mode if you don't want visitors leaving the app.
 
@@ -195,8 +252,9 @@ npm install && npm run typecheck
 sh test/run.sh       # end-to-end test with stub emulators (Docker only, ~1 min)
 ```
 
-`test/run.sh` replaces the emulator with `test/stub-emulator`: a small gRPC server with the same controller
-service, a fake scrcpy on 27200 and a fake `adb`. The test covers:
+`test/run.sh` runs the emulator backend against `test/stub-emulator`: a small gRPC server with the same controller
+service, a fake scrcpy on 27200 and a fake `adb`. (The redroid driver needs a real kernel with binder, so it isn't
+covered: try it against the real thing.) The test covers:
 - the warm pool
 - the per-IP resume
 - the queue and the busy answer
@@ -207,7 +265,8 @@ service, a fake scrcpy on 27200 and a fake `adb`. The test covers:
 - the heartbeat timeout
 - the warm pool settling back afterwards
 
-Layout: `src/pool.ts` (scheduler), `src/docker.ts` (containers), `src/grpc.ts` (emulator gRPC),
+Layout: `src/pool.ts` (scheduler), `src/docker.ts` (containers, emulator backend and device setup),
+`src/redroid.ts` (redroid backend), `src/grpc.ts` (emulator gRPC),
 `src/gateway.ts` (per-session gateway), `src/scrcpy.ts` (scrcpy protocol and input allowlist),
 `src/server.ts` (HTTP API). The proto in `proto/` comes from the upstream repo and AOSP `hardware/google/aemu`
 (Apache 2.0). `scrcpy/` holds the scrcpy server from its

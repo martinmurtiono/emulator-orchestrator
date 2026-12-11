@@ -2,6 +2,9 @@ FROM node:24-slim
 WORKDIR /app
 ENV NODE_ENV=production
 
+# adb for the redroid backend, which reaches each phone's adbd over the network (the emulator images bring their own).
+RUN apt-get update && apt-get install -y --no-install-recommends adb && rm -rf /var/lib/apt/lists/*
+
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-fund --no-audit
 

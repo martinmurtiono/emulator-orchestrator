@@ -3,11 +3,12 @@ import { EmulatorDriver } from './docker.ts'
 import { Gateway } from './gateway.ts'
 import { errMsg, log } from './log.ts'
 import { Pool } from './pool.ts'
+import { RedroidDriver } from './redroid.ts'
 import { createApp } from './server.ts'
 
 async function main() {
   validateConfig(config)
-  const driver = new EmulatorDriver(config)
+  const driver = config.emulator.backend === 'redroid' ? new RedroidDriver(config) : new EmulatorDriver(config)
   await driver.init()
 
   const pool = new Pool(driver, config)
@@ -18,6 +19,7 @@ async function main() {
   server.listen(config.port, () =>
     log.info('emulator orchestrator listening', {
       port: config.port,
+      backend: config.emulator.backend,
       image: config.emulator.image,
       maxEmulators: config.maxEmulators,
       warmPoolSize: config.warmPoolSize,

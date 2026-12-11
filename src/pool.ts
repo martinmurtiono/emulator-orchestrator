@@ -210,7 +210,7 @@ export class Pool extends EventEmitter<{ 'session-ended': [Session] }> {
     }
   }
 
-  /** The ready emulator a session may talk to, if any. */
+  /** The ready emulator a session may talk to over gRPC, if any (none with redroid). */
   emulatorFor(s: Session): EmulatorClient | null {
     return s.state === 'ready' && s.slot?.phase === 'ready' ? s.slot.client : null
   }
@@ -292,9 +292,12 @@ export class Pool extends EventEmitter<{ 'session-ended': [Session] }> {
         // start() waits for the golden image the first time: count the boot from here.
         slot.bootStartedAt = Date.now()
         slot.containerId = id
-        slot.client = new EmulatorClient(`${slot.name}:${this.cfg.emulator.grpcPort}`)
-        await this.waitForBoot(slot, id, current)
-        if (!current()) return
+        if (this.driver.grpc) {
+          slot.client = new EmulatorClient(`${slot.name}:${this.cfg.emulator.grpcPort}`)
+          await this.waitForBoot(slot, id, current)
+          if (!current()) return
+        }
+        // Without gRPC (redroid), setUp itself waits for Android to boot.
         await this.driver.setUp(id, current)
         if (!current()) return
 

@@ -20,7 +20,7 @@ docker network create "$NET" >/dev/null
 
 docker run -d --name "$NAME" --network "$NET" \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  -e EMULATOR_IMAGE=emulator-orchestrator-stub -e EMULATOR_NETWORK="$NET" -e EMULATOR_NAME_PREFIX=emu-test-slot- \
+  -e EMULATOR_BACKEND=emulator -e EMULATOR_IMAGE=emulator-orchestrator-stub -e EMULATOR_NETWORK="$NET" -e EMULATOR_NAME_PREFIX=emu-test-slot- \
   -e MAX_EMULATORS=2 -e WARM_POOL_SIZE=1 -e MAX_QUEUE_LENGTH=1 -e TRUSTED_PROXY_HOPS=1 \
   -e HEARTBEAT_TIMEOUT_SECONDS=8 -e SESSION_MAX_SECONDS=120 -e EMULATOR_TMPFS_DATA=false \
   emulator-orchestrator >/dev/null

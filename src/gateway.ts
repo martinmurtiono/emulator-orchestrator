@@ -62,9 +62,10 @@ export class Gateway {
 
   async handleHttp(req: IncomingMessage, res: ServerResponse, id: string, endpoint: string) {
     const session = this.pool.get(id)
-    const emulator = session && this.pool.emulatorFor(session)
-    if (!session || !emulator) return json(res, 401, { error: 'no active emulator for this session' })
+    if (!session || !this.pool.streamTarget(session)) return json(res, 401, { error: 'no active emulator for this session' })
     this.pool.touch(session)
+    const emulator = this.pool.emulatorFor(session)
+    if (!emulator) return json(res, 501, { error: 'not available with this backend' })
 
     try {
       if (endpoint === 'status' && req.method === 'GET') {
@@ -126,7 +127,7 @@ export class Gateway {
     if (!target) return ws.close(4001, 'no emulator')
     const started = Date.now()
     try {
-      conn = await openScrcpy(this.host, target.containerId, target.host)
+      conn = await openScrcpy(this.host, target)
     } catch (err) {
       log.warn('could not start scrcpy', { session: session.id.slice(0, 6), error: errMsg(err) })
       return ws.close(1011, 'emulator unavailable')

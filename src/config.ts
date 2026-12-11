@@ -30,6 +30,12 @@ function screen(name: string, fallback: string) {
   return { width: Number(m[1]), height: Number(m[2]), density: Number(m[3]) }
 }
 
+function oneOf<T extends string>(name: string, options: readonly T[], fallback: T): T {
+  const raw = str(name, fallback).toLowerCase()
+  if (!options.includes(raw as T)) throw new Error(`${name} must be one of ${options.join(', ')}, got "${raw}"`)
+  return raw as T
+}
+
 function list(name: string, fallback: string[] = []): string[] {
   const raw = env[name]
   if (raw === undefined) return fallback
@@ -38,6 +44,8 @@ function list(name: string, fallback: string[] = []): string[] {
     .map((s) => s.trim())
     .filter(Boolean)
 }
+
+const BACKEND = oneOf('EMULATOR_BACKEND', ['redroid', 'emulator'] as const, 'redroid')
 
 export const config = {
   port: int('PORT', 8080),
@@ -66,12 +74,22 @@ export const config = {
   corsOrigins: list('CORS_ORIGINS'),
 
   emulator: {
-    image: str('EMULATOR_IMAGE'),
+    /**
+     * What runs Android in each container:
+     *  - redroid (default): Android in a container on the host's kernel (redroid/redroid images). Much lighter (no
+     *    VM), boots in seconds without a snapshot, but needs the binder_linux kernel module and privileged containers.
+     *  - emulator: the Android Emulator (an image built with emu-docker), under KVM. Snapshots, gRPC status and GPS.
+     */
+    backend: BACKEND,
+    /** The phone image: redroid's own by default, or (required) the image built with emu-docker. */
+    image: str('EMULATOR_IMAGE', BACKEND === 'redroid' ? 'redroid/redroid:15.0.0_64only-latest' : ''),
     network: str('EMULATOR_NETWORK', 'emulator-net'),
     namePrefix: str('EMULATOR_NAME_PREFIX', 'emu-slot-'),
     grpcPort: int('EMULATOR_GRPC_PORT', 8554),
     /** Extra emulator flags, passed to launch-emulator.sh as EMULATOR_PARAMS. */
     params: str('EMULATOR_PARAMS'),
+    /** adb in the orchestrator's own container: the redroid backend reaches each phone's adbd over the network with it. */
+    localAdbPath: str('ADB_PATH', 'adb'),
     /** Container memory limit in MiB, 0 = no limit. */
     memoryMb: int('EMULATOR_MEMORY_MB', 0),
     /** Container CPU limit, 0 = no limit. */
@@ -112,7 +130,10 @@ export const config = {
     /** The scrcpy server (from the scrcpy release) and its exact version: the protocol changes between versions. */
     serverPath: str('SCRCPY_SERVER_PATH', '/app/scrcpy/scrcpy-server-v5.0.1'),
     version: str('SCRCPY_VERSION', '5.0.1'),
-    /** H.264 bit rate and frame cap. Lower = less bandwidth for visitors on slow connections. */
+    /**
+     * H.264 bit rate and frame cap. Lower = less bandwidth for visitors on slow connections. With redroid, the frame
+     * cap is also the phone's display refresh rate: fewer frames rendered (in software) as well as encoded, less CPU.
+     */
     bitRate: int('SCRCPY_BIT_RATE', 4_000_000),
     maxFps: int('SCRCPY_MAX_FPS', 60),
   },
