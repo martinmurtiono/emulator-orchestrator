@@ -30,12 +30,6 @@ function screen(name: string, fallback: string) {
   return { width: Number(m[1]), height: Number(m[2]), density: Number(m[3]) }
 }
 
-function oneOf<T extends string>(name: string, options: readonly T[], fallback: T): T {
-  const raw = str(name, fallback).toLowerCase()
-  if (!options.includes(raw as T)) throw new Error(`${name} must be one of ${options.join(', ')}, got "${raw}"`)
-  return raw as T
-}
-
 function list(name: string, fallback: string[] = []): string[] {
   const raw = env[name]
   if (raw === undefined) return fallback
@@ -44,8 +38,6 @@ function list(name: string, fallback: string[] = []): string[] {
     .map((s) => s.trim())
     .filter(Boolean)
 }
-
-const BACKEND = oneOf('EMULATOR_BACKEND', ['redroid', 'emulator'] as const, 'redroid')
 
 export const config = {
   port: int('PORT', 8080),
@@ -75,40 +67,28 @@ export const config = {
 
   emulator: {
     /**
-     * What runs Android in each container:
-     *  - redroid (default): Android in a container on the host's kernel (redroid/redroid images). Much lighter (no
-     *    VM), boots in seconds without a snapshot, but needs the binder_linux kernel module and privileged containers.
-     *  - emulator: the Android Emulator (an image built with emu-docker), under KVM. Snapshots, gRPC status and GPS.
+     * The redroid image each phone runs (https://github.com/remote-android/redroid-doc): Android in a container on
+     * the host's own kernel, no VM. Needs the binder_linux kernel module and privileged containers.
      */
-    backend: BACKEND,
-    /** The phone image: redroid's own by default, or (required) the image built with emu-docker. */
-    image: str('EMULATOR_IMAGE', BACKEND === 'redroid' ? 'redroid/redroid:15.0.0_64only-latest' : ''),
+    image: str('EMULATOR_IMAGE', 'redroid/redroid:15.0.0_64only-latest'),
     network: str('EMULATOR_NETWORK', 'emulator-net'),
     namePrefix: str('EMULATOR_NAME_PREFIX', 'emu-slot-'),
-    grpcPort: int('EMULATOR_GRPC_PORT', 8554),
-    /** Extra emulator flags, passed to launch-emulator.sh as EMULATOR_PARAMS. */
+    /** Extra redroid boot parameters, space-separated, e.g. androidboot.redroid_net_ndns=1. */
     params: str('EMULATOR_PARAMS'),
-    /** adb in the orchestrator's own container: the redroid backend reaches each phone's adbd over the network with it. */
-    localAdbPath: str('ADB_PATH', 'adb'),
+    /** adb in the orchestrator's own container: it reaches each phone's adbd over the Docker network. */
+    adbPath: str('ADB_PATH', 'adb'),
+    /** Refuse to start when the host kernel has no binder. Only the test suite (stub phones) turns this off. */
+    checkBinder: bool('CHECK_BINDER', true),
     /** Container memory limit in MiB, 0 = no limit. */
     memoryMb: int('EMULATOR_MEMORY_MB', 0),
     /** Container CPU limit, 0 = no limit. */
     cpus: num('EMULATOR_CPUS', 0),
-    /**
-     * Start every emulator from a "golden" snapshot: the app installed, set up and open, the device locked down.
-     * The orchestrator builds that image itself on start (about a minute, once per APK/setting change), after which
-     * a new emulator is ready in seconds instead of a cold boot plus install. Needs APP_APK_PATH.
-     */
-    snapshot: bool('EMULATOR_SNAPSHOT', true),
     /** Screen as WIDTHxHEIGHT@DPI. Fewer pixels = less to render and encode: smoother video, less bandwidth. */
     screen: screen('EMULATOR_SCREEN', '720x1600@280'),
-    /** Put the emulator's /data on tmpfs (nothing survives the container). Not used with snapshots: see README. */
-    tmpfsData: bool('EMULATOR_TMPFS_DATA', false),
-    adbPath: str('EMULATOR_ADB_PATH', '/android/sdk/platform-tools/adb'),
   },
 
   app: {
-    /** APK to install on every fresh emulator (path inside the orchestrator container). Empty = don't install anything. */
+    /** APK to install on every fresh phone (path inside the orchestrator container). Empty = don't install anything. */
     apkPath: str('APP_APK_PATH'),
     /** Package to launch once the APK is installed, e.g. com.example.myapp. */
     package: str('APP_PACKAGE'),
@@ -131,8 +111,8 @@ export const config = {
     serverPath: str('SCRCPY_SERVER_PATH', '/app/scrcpy/scrcpy-server-v5.0.1'),
     version: str('SCRCPY_VERSION', '5.0.1'),
     /**
-     * H.264 bit rate and frame cap. Lower = less bandwidth for visitors on slow connections. With redroid, the frame
-     * cap is also the phone's display refresh rate: fewer frames rendered (in software) as well as encoded, less CPU.
+     * H.264 bit rate and frame cap. Lower = less bandwidth for visitors on slow connections. The frame cap is also
+     * the phone's display refresh rate: fewer frames rendered (in software) as well as encoded, less CPU.
      */
     bitRate: int('SCRCPY_BIT_RATE', 4_000_000),
     maxFps: int('SCRCPY_MAX_FPS', 60),
@@ -143,7 +123,6 @@ export type Config = typeof config
 
 export function validateConfig(c: Config) {
   const problems: string[] = []
-  if (!c.emulator.image) problems.push('EMULATOR_IMAGE is required (the image built with emu-docker, or a prebuilt one).')
   if (c.maxEmulators < 1) problems.push('MAX_EMULATORS must be at least 1.')
   if (c.warmPoolSize > c.maxEmulators) problems.push('WARM_POOL_SIZE cannot be larger than MAX_EMULATORS.')
   if (c.app.package && !c.app.apkPath) problems.push('APP_PACKAGE is set but APP_APK_PATH is not.')

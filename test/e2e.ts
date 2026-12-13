@@ -1,10 +1,20 @@
-// End-to-end test against a running orchestrator that uses the stub emulator image (see test/run.sh).
+// End-to-end test against a running orchestrator that uses the stub phone image (see test/run.sh).
 // Expects MAX_EMULATORS=2 WARM_POOL_SIZE=1 MAX_QUEUE_LENGTH=1 TRUSTED_PROXY_HOPS=1 HEARTBEAT_TIMEOUT_SECONDS=8.
 import assert from 'node:assert/strict'
 import { WebSocket } from 'ws'
 
 const BASE = process.env.ORCHESTRATOR_URL ?? 'http://emulator-orchestrator:8080'
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+/** What the stub phones have seen (adb commands, control messages that reached scrcpy), from every slot that is up. */
+async function phones(): Promise<{ adb: string; control: string }> {
+  const all = await Promise.all(
+    ['emu-test-slot-0', 'emu-test-slot-1'].map((host) =>
+      fetch(`http://${host}:8000/debug`).then((r) => r.json() as Promise<{ adb: string; control: string }>, () => ({ adb: '', control: '' })),
+    ),
+  )
+  return { adb: all.map((p) => p.adb).join('\n'), control: all.map((p) => p.control).join('') }
+}
 
 async function api(method: string, path: string, ip = '203.0.113.1') {
   const res = await fetch(BASE + path, { method, headers: { 'X-Forwarded-For': ip } })
@@ -42,18 +52,18 @@ for (let i = 0; ; i++) {
   await sleep(250)
 }
 
-step('warm pool boots one emulator')
+step('warm pool boots one phone')
 for (let i = 0; ; i++) {
   const s = (await api('GET', '/api/status')).body
   if (s.slots.some((x: any) => x.phase === 'ready')) {
     console.log('  status:', JSON.stringify(s.slots))
     break
   }
-  if (i > 60) throw new Error('warm emulator never became ready')
+  if (i > 60) throw new Error('warm phone never became ready')
   await sleep(500)
 }
 
-step('visitor A gets the warm emulator immediately')
+step('visitor A gets the warm phone immediately')
 const a = await api('POST', '/api/sessions', '198.51.100.1')
 assert.equal(a.status, 201)
 assert.equal(a.body.state, 'ready', JSON.stringify(a.body))
@@ -65,7 +75,7 @@ const a2 = await api('POST', '/api/sessions', '198.51.100.1')
 assert.equal(a2.status, 200)
 assert.equal(a2.body.id, a.body.id)
 
-step('visitor B gets the second emulator, which has to boot')
+step('visitor B gets the second phone, which has to boot')
 const b = await api('POST', '/api/sessions', '198.51.100.2')
 assert.equal(b.status, 201)
 assert.equal(b.body.state, 'starting', JSON.stringify(b.body))
@@ -84,16 +94,13 @@ const d = await api('POST', '/api/sessions', '198.51.100.4')
 assert.equal(d.status, 503)
 assert.equal(d.body.error, 'busy')
 
-step('gateway: status and GPS for A')
+step('the phones were booted and set up over adb')
+const booted = (await phones()).adb
+assert.match(booted, /shell getprop sys\.boot_completed/)
+
+step('gateway: only the scrcpy WebSocket, no plain HTTP endpoints')
 const gw = BASE + a.body.gatewayPath + '/api/v1/emulator'
-const st = await fetch(gw + '/status')
-assert.equal(st.status, 200)
-const status: any = await st.json()
-assert.equal(status.platformConfig['hw.lcd.width'], '1080')
-const gps = await fetch(gw + '/gps', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ latitude: 30.27, longitude: -97.74 }) })
-assert.equal(gps.status, 200)
-const [lon, lat] = ((await (await fetch(gw + '/status')).json()) as any).platformConfig['stub.gps'].split(',').map(Number)
-assert.ok(Math.abs(lon + 97.74) < 1e-4 && Math.abs(lat - 30.27) < 1e-4, 'GPS reached the emulator (as float32)')
+assert.equal((await fetch(gw + '/status')).status, 404)
 
 step('gateway: wrong session id is rejected')
 assert.equal((await fetch(BASE + '/e/' + 'x'.repeat(32) + '/api/v1/emulator/status')).status, 401)
@@ -146,12 +153,11 @@ const blocked = [
 ]
 for (const m of [...blocked.slice(0, 4), ...allowed, ...blocked.slice(4)]) first.sock.send(m, { binary: !m.toString().startsWith('{') })
 await sleep(500)
-const statusNow = async () => ((await (await fetch(gw + '/status')).json()) as any).platformConfig
-const pc = await statusNow()
-assert.equal(pc['stub.control'], Buffer.concat(allowed).toString('hex'), 'only allowed control messages reach the phone')
-assert.match(pc['stub.adb'], /forward tcp:27183 localabstract:scrcpy_[0-9a-f]{8}/)
-assert.match(pc['stub.adb'], /app_process \/ com\.genymobile\.scrcpy\.Server 5\.0\.1 .*clipboard_autosync=false/)
-assert.match(pc['stub.adb'], /Server 5\.0\.1 .*cleanup=false/, 'scrcpy must keep its jar for the next stream')
+const seen = await phones()
+assert.equal(seen.control, Buffer.concat(allowed).toString('hex'), 'only allowed control messages reach the phone')
+assert.match(seen.adb, /forward tcp:0 localabstract:scrcpy_[0-9a-f]{8}/)
+assert.match(seen.adb, /app_process \/ com\.genymobile\.scrcpy\.Server 5\.0\.1 .*clipboard_autosync=false/)
+assert.match(seen.adb, /Server 5\.0\.1 .*cleanup=false/, 'scrcpy must keep its jar for the next stream')
 
 step('gateway: a second stream replaces the first')
 const firstClosed = new Promise<number>((r) => first.sock.on('close', (code) => r(code)))
@@ -167,7 +173,7 @@ assert.equal((await api('DELETE', `/api/sessions/${a.body.id}`)).status, 204)
 assert.equal(await closed, 4000)
 assert.equal((await api('GET', `/api/sessions/${a.body.id}`)).body.endReason, 'user')
 const cStarting = await waitFor(c.body.id, 'starting', '198.51.100.3', 10_000)
-console.log('  C is', cStarting.state, '(fresh emulator booting)')
+console.log('  C is', cStarting.state, '(fresh phone booting)')
 await waitFor(c.body.id, 'ready', '198.51.100.3', 60_000)
 console.log('  C is ready')
 assert.equal((await fetch(gw + '/status')).status, 401, "A's gateway URL no longer works")

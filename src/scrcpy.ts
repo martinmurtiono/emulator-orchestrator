@@ -85,10 +85,9 @@ export function checkControlMessage(msg: Buffer): Buffer | null {
   }
 }
 
-/** A phone's container: its id, and its name on the Docker network. */
+/** A phone's container. */
 export interface StreamTarget {
   containerId: string
-  host: string
 }
 
 export interface ScrcpyServer {
@@ -111,11 +110,11 @@ export interface ScrcpyConnection {
   exited: Promise<string>
 }
 
-// One connection setup at a time per emulator: the adb forward is shared, so a second setup
-// starting in between would point it at its own server before the first one connected.
+// One connection setup at a time per phone, so two streams starting at once (a reload racing the old tab)
+// never interleave their scrcpy servers' startup on the same device.
 const setupLocks = new Map<string, Promise<unknown>>()
 
-/** Starts a scrcpy server on the emulator and opens its video and control sockets. */
+/** Starts a scrcpy server on the phone and opens its video and control sockets. */
 export async function openScrcpy(host: ScrcpyHost, target: StreamTarget, timeoutMs = 15_000): Promise<ScrcpyConnection> {
   const { containerId } = target
   const previous = setupLocks.get(containerId) ?? Promise.resolve()

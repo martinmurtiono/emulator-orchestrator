@@ -1,9 +1,8 @@
 import { randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { config as appConfig, type Config } from './config.ts'
-import { sleep, type EmulatorDriver } from './docker.ts'
-import { EmulatorClient } from './grpc.ts'
 import { errMsg, log } from './log.ts'
+import type { RedroidDriver } from './redroid.ts'
 
 export type SessionState = 'queued' | 'starting' | 'ready' | 'ended'
 export type EndReason = 'user' | 'expired' | 'inactive' | 'boot_failed' | 'emulator_exited' | 'shutdown'
@@ -40,7 +39,6 @@ export interface Slot {
   /** Bumped every boot and stop, so a slow async step can tell it has been overtaken. */
   generation: number
   containerId: string | null
-  client: EmulatorClient | null
   session: Session | null
   bootStartedAt: number
   readyAt: number
@@ -69,7 +67,7 @@ export class Pool extends EventEmitter<{ 'session-ended': [Session] }> {
   readonly slots: Slot[]
   private sessions = new Map<string, Session>()
   private queue: Session[] = []
-  private driver: EmulatorDriver
+  private driver: RedroidDriver
   private cfg: Config
   private timer: NodeJS.Timeout | null = null
   private shuttingDown = false
@@ -78,7 +76,7 @@ export class Pool extends EventEmitter<{ 'session-ended': [Session] }> {
   private bootBackoffUntil = 0
   private backoffTimer: NodeJS.Timeout | null = null
 
-  constructor(driver: EmulatorDriver, cfg: Config = appConfig) {
+  constructor(driver: RedroidDriver, cfg: Config = appConfig) {
     super()
     this.driver = driver
     this.cfg = cfg
@@ -88,7 +86,6 @@ export class Pool extends EventEmitter<{ 'session-ended': [Session] }> {
       phase: 'empty' as SlotPhase,
       generation: 0,
       containerId: null,
-      client: null,
       session: null,
       bootStartedAt: 0,
       readyAt: 0,
@@ -210,16 +207,11 @@ export class Pool extends EventEmitter<{ 'session-ended': [Session] }> {
     }
   }
 
-  /** The ready emulator a session may talk to over gRPC, if any (none with redroid). */
-  emulatorFor(s: Session): EmulatorClient | null {
-    return s.state === 'ready' && s.slot?.phase === 'ready' ? s.slot.client : null
-  }
-
   /** Where a ready session's screen can be streamed from. */
-  streamTarget(s: Session): { containerId: string; host: string } | null {
+  streamTarget(s: Session): { containerId: string } | null {
     const slot = s.slot
     if (s.state !== 'ready' || slot?.phase !== 'ready' || !slot.containerId) return null
-    return { containerId: slot.containerId, host: slot.name }
+    return { containerId: slot.containerId }
   }
 
   // ---------------------------------------------------------------- scheduling
@@ -289,15 +281,8 @@ export class Pool extends EventEmitter<{ 'session-ended': [Session] }> {
       try {
         const id = await this.driver.start(slot.index, slot.name)
         if (!current()) return void (await this.driver.remove(id))
-        // start() waits for the golden image the first time: count the boot from here.
-        slot.bootStartedAt = Date.now()
         slot.containerId = id
-        if (this.driver.grpc) {
-          slot.client = new EmulatorClient(`${slot.name}:${this.cfg.emulator.grpcPort}`)
-          await this.waitForBoot(slot, id, current)
-          if (!current()) return
-        }
-        // Without gRPC (redroid), setUp itself waits for Android to boot.
+        // Waits for Android to boot (up to BOOT_TIMEOUT_SECONDS), then installs and sets everything up.
         await this.driver.setUp(id, current)
         if (!current()) return
 
@@ -331,27 +316,11 @@ export class Pool extends EventEmitter<{ 'session-ended': [Session] }> {
     })()
   }
 
-  private async waitForBoot(slot: Slot, containerId: string, current: () => boolean) {
-    const deadline = slot.bootStartedAt + this.cfg.bootTimeoutMs
-    for (let attempt = 0; current(); attempt++) {
-      if (Date.now() > deadline) throw new Error(`not booted after ${this.cfg.bootTimeoutMs / 1000}s`)
-      try {
-        if ((await slot.client!.getStatus(3000)).booted) return
-      } catch {
-        // gRPC isn't up yet while the container starts.
-      }
-      if (attempt % 10 === 9 && !(await this.driver.isRunning(containerId))) throw new Error('container exited while booting')
-      await sleep(500) // a snapshot boot takes seconds: don't add up to two more
-    }
-  }
-
   private stopSlot(slot: Slot): Promise<void> {
     if (slot.phase === 'empty') return Promise.resolve()
     if (slot.stopping) return slot.stopping
     slot.generation++
     slot.phase = 'stopping'
-    slot.client?.close()
-    slot.client = null
     slot.containerId = null
     slot.stopping = (async () => {
       try {

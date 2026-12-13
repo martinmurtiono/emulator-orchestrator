@@ -1,40 +1,36 @@
-// A stand-in for the emulator container in tests: serves the emulator's gRPC controller on 8554,
-// reports "booted" after BOOT_DELAY_MS, and plays scrcpy's side of a stream on 27200 (where socat
-// would expose the real one). The fake adb next to it logs its calls to /tmp/adb.log.
-import { readFileSync } from 'node:fs'
+// A stand-in for a redroid phone in tests. The orchestrator's adb is replaced by test/fake-adb.mjs, which sends
+// every command for this phone here (HTTP on 8000) and relays forwarded sockets to the fake scrcpy server on 27200.
+//   GET  /        adbd is "up" (what `adb connect` checks)
+//   POST /adb     {args}: one adb command for this phone; answers {exitCode, output}
+//   GET  /debug   what the phone has seen: adb commands, and the control messages that reached scrcpy (hex)
+import { createServer as createHttpServer } from 'node:http'
 import { createServer, type Socket } from 'node:net'
-import * as grpc from '@grpc/grpc-js'
-import * as protoLoader from '@grpc/proto-loader'
 
-const def = protoLoader.loadSync(['emulator_controller.proto'], {
-  includeDirs: ['/app/proto'], keepCase: true, longs: Number, enums: String, defaults: true, oneofs: true,
-})
-const pkg = grpc.loadPackageDefinition(def) as any
 const started = Date.now()
 const bootDelay = Number(process.env.BOOT_DELAY_MS ?? 3000)
-let gps: number[] = []
+const adbLog: string[] = []
 const control: string[] = []
-const adbLog = () => {
-  try {
-    return readFileSync('/tmp/adb.log', 'utf8')
-  } catch {
-    return ''
-  }
-}
 
-const server = new grpc.Server()
-server.addService(pkg.android.emulation.control.EmulatorController.service, {
-  getStatus: (_call: any, cb: any) =>
-    cb(null, {
-      version: 'stub', uptime: Date.now() - started, booted: Date.now() - started > bootDelay,
-      platformConfig: { 'hw.lcd.width': '1080', 'hw.lcd.height': '2400', 'stub.gps': gps.join(','), 'stub.control': control.join(''), 'stub.adb': adbLog() },
-    }),
-  setPhysicalModel: (call: any, cb: any) => {
-    gps = call.request.value.data
-    cb(null, {})
-  },
-})
-server.bindAsync('0.0.0.0:8554', grpc.ServerCredentials.createInsecure(), () => console.log('stub emulator on 8554'))
+createHttpServer((req, res) => {
+  const reply = (body: unknown) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify(body))
+  }
+  if (req.method === 'GET' && req.url === '/debug') return reply({ adb: adbLog.join('\n'), control: control.join('') })
+  if (req.method === 'POST' && req.url === '/adb') {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const args: string[] = JSON.parse(body).args
+      const line = args.join(' ')
+      adbLog.push(line)
+      if (line === 'shell getprop sys.boot_completed') return reply({ exitCode: 0, output: Date.now() - started > bootDelay ? '1' : '' })
+      return reply({ exitCode: 0, output: '' })
+    })
+    return
+  }
+  reply({ ok: true })
+}).listen(8000, () => console.log('stub phone adb on 8000'))
 
 // scrcpy: connections come in pairs, video then control (as with the real server's forward tunnel).
 const header = (flags: number, pts: number, size: number) => {

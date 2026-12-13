@@ -6,15 +6,12 @@ import type { Pool, Session } from './pool.ts'
 import { CODEC_H264, PacketReader, TYPE_RESET_VIDEO, checkControlMessage, openScrcpy, type ScrcpyConnection, type ScrcpyHost } from './scrcpy.ts'
 
 /**
- * The per-session gateway to a visitor's emulator. Each session gets its own base URL, /e/<sessionId>,
+ * The per-session gateway to a visitor's phone. Each session gets its own base URL, /e/<sessionId>,
  * so the browser needs no auth headers (which WebSockets can't send):
  *
- *   GET  /e/<id>/api/v1/emulator/status   → emulator status (screen size, …)
- *   POST /e/<id>/api/v1/emulator/gps      → mock location
  *   WS   /e/<id>/api/v1/emulator/scrcpy   → the screen and input, over scrcpy
  *
- * The scrcpy socket carries everything over the page's own origin (so it passes any HTTP proxy, with
- * no UDP, STUN or TURN):
+ * The scrcpy socket carries everything over one WebSocket on the page's own origin, so it passes any HTTP proxy:
  *   server → browser: binary messages, each one scrcpy video packet (12-byte header + H.264 payload)
  *   browser → server: binary messages, each one scrcpy control message (touch, key, text, scroll, back),
  *                     checked against an allowlist (scrcpy.ts) before it reaches the phone
@@ -60,31 +57,11 @@ export class Gateway {
     return m ? { id: m[1], endpoint: m[2] } : null
   }
 
-  async handleHttp(req: IncomingMessage, res: ServerResponse, id: string, endpoint: string) {
+  /** The gateway has no plain HTTP endpoints: only the scrcpy WebSocket. */
+  handleHttp(_req: IncomingMessage, res: ServerResponse, id: string) {
     const session = this.pool.get(id)
-    if (!session || !this.pool.streamTarget(session)) return json(res, 401, { error: 'no active emulator for this session' })
-    this.pool.touch(session)
-    const emulator = this.pool.emulatorFor(session)
-    if (!emulator) return json(res, 501, { error: 'not available with this backend' })
-
-    try {
-      if (endpoint === 'status' && req.method === 'GET') {
-        return json(res, 200, await emulator.getStatus())
-      }
-      if (endpoint === 'gps' && req.method === 'POST') {
-        const body = await readJson(req)
-        const lat = Number(body.latitude)
-        const lon = Number(body.longitude)
-        const alt = Number(body.altitude ?? 0)
-        if (![lat, lon, alt].every(Number.isFinite)) return json(res, 400, { error: 'latitude and longitude must be numbers' })
-        await emulator.setGps(lat, lon, alt)
-        return json(res, 200, { status: 'success' })
-      }
-      return json(res, 404, { error: 'not found' })
-    } catch (err) {
-      log.warn('gateway request failed', { endpoint, error: errMsg(err) })
-      return json(res, 502, { error: 'emulator did not answer' })
-    }
+    if (!session || !this.pool.streamTarget(session)) return json(res, 401, { error: 'no active phone for this session' })
+    return json(res, 404, { error: 'not found' })
   }
 
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, id: string, endpoint: string) {
@@ -98,7 +75,7 @@ export class Gateway {
     this.wss.handleUpgrade(req, socket, head, (ws) => void this.bridge(ws, session))
   }
 
-  /** Connects a browser's WebSocket to a fresh scrcpy server on the session's emulator. */
+  /** Connects a browser's WebSocket to a fresh scrcpy server on the session's phone. */
   private async bridge(ws: WebSocket, session: Session) {
     // One stream per visitor: a newer one (reload, second tab) replaces the older.
     for (const old of this.sockets.get(session.id) ?? []) old.close(4002, 'replaced by a newer stream')
@@ -124,13 +101,13 @@ export class Gateway {
     })
 
     const target = this.pool.streamTarget(session)
-    if (!target) return ws.close(4001, 'no emulator')
+    if (!target) return ws.close(4001, 'no phone')
     const started = Date.now()
     try {
       conn = await openScrcpy(this.host, target)
     } catch (err) {
       log.warn('could not start scrcpy', { session: session.id.slice(0, 6), error: errMsg(err) })
-      return ws.close(1011, 'emulator unavailable')
+      return ws.close(1011, 'phone unavailable')
     }
     if (closed) {
       conn.video.destroy()
@@ -190,16 +167,4 @@ export class Gateway {
 export function json(res: ServerResponse, status: number, body: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
   res.end(JSON.stringify(body))
-}
-
-export async function readJson(req: IncomingMessage, limit = 16 * 1024): Promise<any> {
-  let size = 0
-  const chunks: Buffer[] = []
-  for await (const chunk of req) {
-    size += chunk.length
-    if (size > limit) throw new Error('body too large')
-    chunks.push(chunk)
-  }
-  if (!size) return {}
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'))
 }

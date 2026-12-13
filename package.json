@@ -2,7 +2,7 @@
   "name": "emulator-orchestrator",
   "private": true,
   "version": "0.1.0",
-  "description": "Hands out per-visitor Android emulator containers (google/android-emulator-container-scripts) with a queue, and serves the android-emulator-webrtc gateway protocol for each session.",
+  "description": "Hands out a fresh per-visitor Android phone (a redroid container) with a queue, and streams its screen and input to the browser over scrcpy.",
   "type": "module",
   "engines": {
     "node": ">=24"
@@ -13,8 +13,6 @@
     "test": "sh test/run.sh"
   },
   "dependencies": {
-    "@grpc/grpc-js": "^1.14.0",
-    "@grpc/proto-loader": "^0.8.0",
     "dockerode": "^4.0.9",
     "ws": "^8.18.3"
   },
