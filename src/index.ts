@@ -1,13 +1,13 @@
 import { config, validateConfig } from './config.ts'
-import { EmulatorDriver } from './docker.ts'
 import { Gateway } from './gateway.ts'
 import { errMsg, log } from './log.ts'
 import { Pool } from './pool.ts'
+import { RedroidDriver } from './redroid.ts'
 import { createApp } from './server.ts'
 
 async function main() {
   validateConfig(config)
-  const driver = new EmulatorDriver(config)
+  const driver = new RedroidDriver(config)
   await driver.init()
 
   const pool = new Pool(driver, config)

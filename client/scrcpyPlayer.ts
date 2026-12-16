@@ -7,7 +7,7 @@
  *   player.close()   // when the dialog closes
  *
  * Everything goes over one WebSocket on the page's own origin (see the orchestrator's gateway.ts), so it
- * works wherever the page loads: no WebRTC, UDP or TURN. Frames are H.264, decoded with WebCodecs
+ * works wherever the page loads, through any HTTP proxy. Frames are H.264, decoded with WebCodecs
  * (Chrome/Edge 94+, Firefox 130+, Safari 16.4+).
  */
 
@@ -382,5 +382,5 @@ function avcCodec(config: Uint8Array): string {
       return `avc1.${hex(config[i + 4])}${hex(config[i + 5])}${hex(config[i + 6])}`
     }
   }
-  return 'avc1.42e01f' // constrained baseline 3.1: what the emulator's encoder makes
+  return 'avc1.42e01f' // constrained baseline 3.1: what Android's software encoder makes
 }

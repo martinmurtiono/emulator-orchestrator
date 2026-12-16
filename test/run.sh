@@ -1,6 +1,6 @@
 #!/bin/sh
-# Runs the orchestrator against stub emulators on a throwaway network, then test/e2e.ts.
-# Needs only Docker. Usage: sh test/run.sh
+# Runs the orchestrator against stub phones (test/stub-phone, driven by test/fake-adb.mjs) on a throwaway
+# network, then test/e2e.ts. Needs only Docker: no binder or redroid. Usage: sh test/run.sh
 set -eu
 cd "$(dirname "$0")/.."
 NET=emulator-test-net
@@ -15,14 +15,15 @@ trap cleanup EXIT
 cleanup
 
 docker build -q -t emulator-orchestrator . >/dev/null
-docker build -q -t emulator-orchestrator-stub test/stub-emulator >/dev/null
+docker build -q -t emulator-orchestrator-stub test/stub-phone >/dev/null
 docker network create "$NET" >/dev/null
 
 docker run -d --name "$NAME" --network "$NET" \
-  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/test/fake-adb.mjs:/test/fake-adb.mjs:ro" \
+  -e ADB_PATH=/test/fake-adb.mjs -e CHECK_BINDER=false \
   -e EMULATOR_IMAGE=emulator-orchestrator-stub -e EMULATOR_NETWORK="$NET" -e EMULATOR_NAME_PREFIX=emu-test-slot- \
   -e MAX_EMULATORS=2 -e WARM_POOL_SIZE=1 -e MAX_QUEUE_LENGTH=1 -e TRUSTED_PROXY_HOPS=1 \
-  -e HEARTBEAT_TIMEOUT_SECONDS=8 -e SESSION_MAX_SECONDS=120 -e EMULATOR_TMPFS_DATA=false \
+  -e HEARTBEAT_TIMEOUT_SECONDS=8 -e SESSION_MAX_SECONDS=120 \
   emulator-orchestrator >/dev/null
 
 status=0

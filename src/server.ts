@@ -15,7 +15,7 @@ import type { Pool } from './pool.ts'
  *   GET    /api/status                    capacity overview (to show "busy" before anyone clicks)
  *   GET    /healthz
  *
- * plus the per-session emulator gateway under /e/<id>/ (see gateway.ts).
+ * plus the per-session gateway (the scrcpy WebSocket) under /e/<id>/ (see gateway.ts).
  */
 export function createApp(pool: Pool, gateway: Gateway, cfg: Config = appConfig) {
   const server = createServer((req, res) => {
@@ -66,7 +66,7 @@ export function createApp(pool: Pool, gateway: Gateway, cfg: Config = appConfig)
     }
 
     const g = Gateway.parse(path)
-    if (g) return gateway.handleHttp(req, res, g.id, g.endpoint)
+    if (g) return gateway.handleHttp(req, res, g.id)
 
     return json(res, 404, { error: 'not found' })
   }
